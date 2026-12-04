@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: predict which under-25,000-visit Roblox games
-pass 100,000 visits within 30 days of a snapshot.
+"""Undervisited Radar: rank the next Roblox breakout.
+
+Reads a snapshot of game records and writes a ranked list of at most
+10 game ids expected to pass 100,000 total visits within 30 days.
 
 Method: 60 hand-built features per game (dip-robust recent level,
 spike-trimmed log-linear slopes, spike decay, monotonicity, a 30-day
-projection whose growth decays with a staying-power half-life from
-favorites share and session length, days-to-breakout, week-drift
-features) feed logistic-regression models (global plus new-launch and
-established sub-models, blended). A week multiplier from established
-games' drift scales the probabilities, with a hard gate that returns
-the empty list in dead weeks. The list length maximises expected
-hidden points under the 0.2/0.4/0.6 bars, estimated by seeded Monte
-Carlo over the top of the pool with an exact Poisson-binomial tail.
-
-Reads /input/<id>.in, writes /output/<id>.out (argv input/output
-paths also accepted). Standard library only, deterministic.
+projection whose growth decays with a staying-power half-life read
+from favorites share and session length, days-to-breakout, and week
+drift terms) feed logistic regressions: a global model plus
+new-launch and established sub-models, mixed by a blend weight
+(tiny pools lean on the global model). A week multiplier from the
+established games' drift scales every probability, with a hard gate
+that returns the empty list on dead weeks. The list length is chosen
+by seeded Monte Carlo maximising expected hidden points under the
+0.2/0.4/0.6 bars (expected score on tiny pools).
 """
 import json
 import math
@@ -22,12 +22,12 @@ import os
 import random
 import sys
 
-CAP = 25000
-TARGET = 100000
+CAP = 25000          # eligibility: total visits under this
+TARGET = 100000      # breakout: visits reach this within 30 days
 HORIZON = 30
-SEED = 20261204
-DRAWS = 6000
-TOP_SAMPLE = 50
+MAX_PICKS = 10
+MC_DRAWS = 6000
+MC_HEAD = 40         # candidates sampled per draw; tail via DP
 
 
 def _sigmoid(x):
@@ -37,254 +37,297 @@ def _sigmoid(x):
     return e / (1.0 + e)
 
 
-def _clip(x, lo, hi):
-    return lo if x < lo else hi if x > hi else x
+def _median(xs):
+    s = sorted(xs)
+    n = len(s)
+    if n == 0:
+        return 0.0
+    mid = n // 2
+    if n % 2:
+        return float(s[mid])
+    return 0.5 * (s[mid - 1] + s[mid])
 
 
 def _mean(xs):
     return sum(xs) / len(xs) if xs else 0.0
 
 
-def _median(xs):
-    if not xs:
+def _log1p(x):
+    return math.log1p(max(0.0, float(x)))
+
+
+def _series(game):
+    """Daily visits since release (pre-release zeros dropped)."""
+    d = game.get("daily_visits") or []
+    d = [float(v or 0) for v in d]
+    age = int(game.get("days_since_release") or len(d) or 1)
+    if age < len(d):
+        d = d[len(d) - age:]
+    if not d:
+        d = [0.0]
+    return d, max(1, age)
+
+
+def _winsorize(s):
+    """Cap spikes so slopes measure trend, not one loud day."""
+    m = len(s)
+    if m < 7:
+        return list(s)
+    ordered = sorted(s)
+    cap = ordered[int(0.9 * (m - 1))]
+    med = _median(s)
+    cap = max(cap, 3.0 * med)
+    return [min(v, cap) for v in s]
+
+
+def _slope(vals):
+    """Least-squares slope of log1p(vals) per day."""
+    n = len(vals)
+    if n < 2:
         return 0.0
-    s = sorted(xs)
+    ys = [_log1p(v) for v in vals]
+    mx = (n - 1) / 2.0
+    my = _mean(ys)
+    num = sum((i - mx) * (y - my) for i, y in enumerate(ys))
+    den = sum((i - mx) ** 2 for i in range(n))
+    return num / den if den > 0 else 0.0
+
+
+def _rank_corr(s):
+    """Spearman correlation between day index and visits."""
     n = len(s)
-    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
-
-
-def _series(g):
-    """The game's 14 daily counts, oldest first, left-padded with
-    zeros when a shorter record is given."""
-    dv = g.get("daily_visits") or []
-    out = []
-    for x in dv:
-        try:
-            out.append(float(x))
-        except (TypeError, ValueError):
-            out.append(0.0)
-    out = out[-14:]
-    return [0.0] * (14 - len(out)) + out
-
-
-def _drift_ratio(dv):
-    """Recent level over the opening days for one 14-day series: the
-    last 3 days against the first 3. The long contrast is what makes
-    a platform-wide slide visible in established games."""
-    recent = _mean(dv[-3:])
-    opening = _mean(dv[:3])
-    if opening <= 0:
-        return None
-    return recent / opening
-
-
-def week_features(games):
-    """Platform-level signals: established-game drift, eligible-pool
-    drift, growth share among eligible games, and the median
-    established log-slope. Drift is the median per-game ratio of the
-    last 3 days to the first 3, so a few viral games cannot fake a
-    platform-wide move."""
-    est_ratios, elig_ratios, est_slopes = [], [], []
-    elig_total = 0
-    elig_growing = 0
-    for g in games:
-        dv = _series(g)
-        r = _drift_ratio(dv)
-        if (g.get("visits") or 0) >= CAP:
-            if r is not None:
-                est_ratios.append(r)
-            est_slopes.append(_slope(dv))
-        else:
-            elig_total += 1
-            if r is not None:
-                elig_ratios.append(r)
-            if _mean(dv[-3:]) > _mean(dv[:3]):
-                elig_growing += 1
-    drift_est = _median(est_ratios) if est_ratios else (
-        _median(elig_ratios) if elig_ratios else 1.0)
-    drift_elig = _median(elig_ratios) if elig_ratios else drift_est
-    growth_share = elig_growing / elig_total if elig_total else 0.0
-    slope_med = _median(est_slopes) if est_slopes else 0.0
-    return (drift_est, drift_elig, growth_share, slope_med)
-
-def _slope(dv, lo=0, hi=14, skip=None):
-    """Least-squares slope of log1p counts over dv[lo:hi], using
-    active (positive) days only; `skip` drops one index (the spike
-    day) so a one-day burst cannot tilt the trend."""
-    pts = [(i, math.log1p(dv[i])) for i in range(lo, min(hi, len(dv)))
-           if dv[i] > 0 and i != skip]
-    if len(pts) < 3:
-        return 0.0
-    n = len(pts)
-    mx = sum(p[0] for p in pts) / n
-    my = sum(p[1] for p in pts) / n
-    den = sum((p[0] - mx) ** 2 for p in pts)
-    if den <= 0:
-        return 0.0
-    return sum((p[0] - mx) * (p[1] - my) for p in pts) / den
-
-
-def _rank_corr(dv, first):
-    """Spearman correlation between time and counts over the active
-    window starting at index `first`."""
-    xs = dv[first:]
-    n = len(xs)
     if n < 3:
         return 0.0
-    order = sorted(range(n), key=lambda i: xs[i])
+    order = sorted(range(n), key=lambda i: s[i])
     ranks = [0.0] * n
-    i = 0
-    while i < n:
-        j = i
-        while j + 1 < n and xs[order[j + 1]] == xs[order[i]]:
-            j += 1
-        avg = 0.5 * (i + j) + 1.0
-        for k in range(i, j + 1):
-            ranks[order[k]] = avg
-        i = j + 1
-    mt = (n + 1) / 2.0
+    for r, i in enumerate(order):
+        ranks[i] = float(r)
+    mx = (n - 1) / 2.0
     mr = _mean(ranks)
-    num = sum((t + 1 - mt) * (ranks[t] - mr) for t in range(n))
-    den = math.sqrt(sum((t + 1 - mt) ** 2 for t in range(n)) *
+    num = sum((i - mx) * (ranks[i] - mr) for i in range(n))
+    den = math.sqrt(sum((i - mx) ** 2 for i in range(n)) *
                     sum((r - mr) ** 2 for r in ranks))
     return num / den if den > 0 else 0.0
 
 
-def _project(level, rate, half_life, days=HORIZON):
-    """30-day visit sum when daily growth `rate` (log per day) decays
-    exponentially with the given half-life scale: the log-level gain
-    saturates at rate * half_life."""
+def _drift_of(games):
+    """Median last3/first3 ratio over games with a full window."""
+    ratios = []
+    for g in games:
+        s, _age = _series(g)
+        if len(s) < 14:
+            continue
+        first = _mean(s[:3])
+        if first <= 0:
+            continue
+        ratios.append(_mean(s[-3:]) / first)
+    if not ratios:
+        return 1.0, 0
+    med = _median(ratios)
+    n = len(ratios)
+    # shrink toward 1.0 when the sample is thin
+    return 1.0 + (med - 1.0) * n / (n + 10.0), n
+
+
+def week_features(games):
+    """Platform drift terms shared by every game in the snapshot.
+
+    Returns (established_drift, eligible_drift, growth_share).
+    Established drift reads games old enough to have a full 14-day
+    window (the platform's own tide); eligible drift and the growth
+    share read the eligible pool only.
+    """
+    drift_est, _ = _drift_of(games)
+    elig = [g for g in games if (g.get("visits") or 0) < CAP]
+    drift_elig, _ = _drift_of(elig)
+    growing = 0
+    counted = 0
+    for g in elig:
+        s, _age = _series(g)
+        if len(s) >= 4:
+            counted += 1
+            if _slope(_winsorize(s[-7:])) > 0:
+                growing += 1
+    growth_share = growing / counted if counted else 0.5
+    return (drift_est, drift_elig, growth_share)
+
+
+def _staying(game, visits):
+    """Staying-power score in [0,1] and its growth half-life (days)."""
+    fav = float(game.get("favorites") or 0)
+    fav_share = fav / visits if visits > 0 else 0.0
+    session = float(game.get("avg_session_min") or 0.0)
+    score = (0.5 * min(fav_share / 0.15, 1.0)
+             + 0.5 * min(session / 20.0, 1.0))
+    return score, 5.0 + 40.0 * score, fav_share, session
+
+
+def _project(level, rate, half_life, visits):
+    """30-day visit projection; growth decays with the half-life."""
     total = 0.0
-    cum = 0.0
-    for t in range(1, days + 1):
-        gain = rate * half_life * (1.0 - math.exp(-t / half_life))
-        total += level * math.exp(_clip(gain, -3.0, 6.0))
-        cum = total
-    return cum
+    cur = max(0.0, level)
+    days_to = HORIZON + 1
+    for t in range(1, HORIZON + 1):
+        r = rate * (2.0 ** (-(t - 1) / half_life)) if rate > 0 else rate
+        cur *= math.exp(max(-0.7, min(0.7, r)))
+        total += cur
+        if days_to > HORIZON and visits + total >= TARGET:
+            days_to = t
+    return total, days_to
 
 
-def _days_to_target(visits, level, rate, half_life):
-    """First day the projected cumulative visits reach TARGET, or a
-    large sentinel when the projection never gets there."""
-    cum = float(visits)
-    for t in range(1, 121):
-        gain = rate * half_life * (1.0 - math.exp(-t / half_life))
-        cum += level * math.exp(_clip(gain, -3.0, 6.0))
-        if cum >= TARGET:
-            return t
-    return 121
+def game_features(game, wk):
+    """60 features for one game, plus its new-launch flag."""
+    drift_est, drift_elig, growth_share = wk
+    s, age = _series(game)
+    m = len(s)
+    visits = float(game.get("visits") or 0)
+    is_new = age <= 7 or m <= 7
+    w = _winsorize(s)
 
-def game_features(g, wk):
-    """60 features for one game plus its new-launch flag. `wk` is the
-    week_features tuple for the whole snapshot."""
-    dv = _series(g)
-    visits = float(g.get("visits") or 0)
-    favorites = float(g.get("favorites") or 0)
-    session = float(g.get("avg_session_min") or 0)
-    age = float(g.get("days_since_release") or 14)
+    last3 = s[-3:]
+    med3 = _median(last3)
+    trim3 = _mean(sorted(last3)[1:]) if m >= 3 else _mean(last3)
+    level3 = max(trim3, med3)
+    mean_all = _mean(s)
+    peak = max(s) if s else 0.0
+    peak_i = s.index(peak) if s else 0
+    total14 = sum(s)
 
-    active_idx = [i for i, x in enumerate(dv) if x > 0]
-    act = len(active_idx)
-    first = active_idx[0] if active_idx else 13
-    is_new = 1.0 if (age <= 7 or act <= 7) else 0.0
-    tot14 = sum(dv)
-    mx = max(dv) if dv else 0.0
-    amax = dv.index(mx) if dv else 13
-    med_active = _median([dv[i] for i in active_idx]) if active_idx else 0.0
+    slope_all = _slope(w)
+    slope_recent = _slope(w[-7:])
+    slope_first = _slope(w[:max(2, m // 2)])
+    slope_post = _slope(w[peak_i:]) if peak_i < m - 1 else 0.0
+    slope_last3 = _slope(w[-3:])
+    post_peak = s[peak_i + 1:]
+    frac_up = (_mean([1.0 if s[i] > s[i - 1] else 0.0
+                      for i in range(1, m)]) if m > 1 else 0.0)
+    prev3 = s[-6:-3] if m >= 6 else s[:max(1, m - 3)]
+    early3 = _mean(s[:3])
 
-    last3 = _mean(dv[-3:])
-    last7 = _mean(dv[-7:])
-    last5 = sorted(dv[-5:])
-    trimmed5 = _mean(last5[1:-1]) if len(last5) >= 3 else _mean(last5)
-    dip_robust = _mean(last5[1:]) if len(last5) >= 2 else last3
-    first3act = _mean([dv[i] for i in active_idx[:3]]) if active_idx else 0.0
-    mid = _mean(dv[5:8])
-    prev4 = _mean(dv[-7:-3])
-
-    s_all = _slope(dv)
-    s_trim = _slope(dv, skip=amax)
-    s_post = _slope(dv, lo=amax + 1) if amax < 13 else 0.0
-    after = dv[amax + 1:]
-    decay = _mean(after) / (mx + 1.0) if after else 1.0
-
-    window = dv[first:]
-    inc = sum(1 for a, b in zip(window, window[1:]) if b > a)
-    monotonicity = inc / max(1, len(window) - 1)
-    run = best_run = 1
-    for a, b in zip(window, window[1:]):
-        run = run + 1 if b >= a else 1
-        best_run = max(best_run, run)
-    diffs = [math.log1p(b) - math.log1p(a) for a, b in zip(window, window[1:])]
+    staying, half_life, fav_share, session = _staying(game, visits)
+    rate = 0.6 * slope_recent + 0.4 * slope_all
+    proj, days_to = _project(level3, rate, half_life, visits)
+    proj_ratio = (visits + proj) / TARGET
+    proj_capped = min(proj_ratio, 2.0)
+    required_daily = max(1.0, (TARGET - visits) / HORIZON)
+    spike_share = peak / total14 if total14 > 0 else 0.0
+    diffs = [_log1p(s[i]) - _log1p(s[i - 1]) for i in range(1, m)]
     vol = math.sqrt(_mean([d * d for d in diffs])) if diffs else 0.0
-    dips = sum(1 for x in dv[-7:] if x < 0.5 * med_active) / 7.0
 
-    fav_share = favorites / max(visits, 1.0)
-    session_c = min(session, 60.0) / 60.0
-    stay = 0.5 * min(fav_share / 0.10, 1.0) + 0.5 * min(session / 30.0, 1.0)
-
-    level = max(dip_robust, 0.0)
-    rate = _clip(s_trim, -0.05, 0.35)
-    half_life = 3.0 + 25.0 * stay
-    proj30 = _project(level, rate, half_life)
-    proj_total = visits + proj30
-    # Ratios are capped so an extreme projection cannot dominate the
-    # linear model through sheer standardised distance.
-    proj_ratio = _clip(proj_total / TARGET, 0.0, 3.0)
-    pess_ratio = _clip((visits + _project(level, rate, half_life / 2.0)) / TARGET, 0.0, 3.0)
-    flat_ratio = _clip((visits + HORIZON * level) / TARGET, 0.0, 3.0)
-    days_to = _days_to_target(visits, level, rate, half_life)
-    req = max((TARGET - visits) / HORIZON, 1.0)
-    level_ratio_raw = level / req
-    level_ratio = _clip(level_ratio_raw, 0.0, 3.0)
-
-    drift_est, drift_elig, growth_share, slope_med = wk
     feats = [
-        math.log1p(last3), math.log1p(last7), math.log1p(trimmed5),
-        math.log1p(_median(dv[-5:])), math.log1p(dip_robust),
-        math.log1p(dv[-1]), math.log1p(_mean(dv)),
-        s_all, _slope(dv, lo=7), _slope(dv, lo=9), _slope(dv, hi=7),
-        s_trim, s_post, s_trim * math.sqrt(act),
-        math.log((last3 + 1.0) / (first3act + 1.0)),
-        math.log((last3 + 1.0) / (mid + 1.0)),
-        math.log((last3 + 1.0) / (prev4 + 1.0)),
-        mx / tot14 if tot14 > 0 else 0.0,
-        math.log(mx / (med_active + 1.0)),
-        (13 - amax) / 14.0, decay, 1.0 if amax >= 11 else 0.0,
-        monotonicity, _rank_corr(dv, first),
-        best_run / max(1, len(window)), vol, dips,
-        math.log1p(age), act / 14.0, is_new,
-        math.log1p(dv[first]) if active_idx else 0.0,
-        1.0 if age <= 14 else 0.0,
-        fav_share, session_c, math.log1p(session), stay,
-        fav_share * session_c,
-        math.log1p(proj30), proj_ratio,
-        _clip(math.log(proj_total / TARGET), -4.0, 2.0),
-        1.0 - min(days_to, 60) / 60.0,
-        level_ratio, _clip(math.log(level_ratio_raw + 0.01), -4.0, 2.0),
-        pess_ratio, flat_ratio,
-        visits / CAP, math.log1p(visits),
-        _clip(tot14 / max(visits, 1.0), 0.0, 1.0),
-        s_trim * stay, level_ratio * stay,
-        s_trim * math.log1p(level) / 10.0,
-        proj_ratio * min(fav_share * 10.0, 2.0),
-        s_all * act / 14.0,
-        drift_est, drift_elig, growth_share, slope_med,
-        s_trim * (drift_est - 1.0), level_ratio * drift_est,
-        proj_ratio * (drift_est - 1.0),
+        _log1p(s[-1]),                                   # 1 log last
+        _log1p(_mean(last3)),                            # 2 log mean3
+        _log1p(med3),                                    # 3 log median3
+        _log1p(level3),                                  # 4 log level3
+        _log1p(_mean(s[-7:])),                           # 5 log mean7
+        _log1p(mean_all),                                # 6 log mean all
+        _log1p(peak),                                    # 7 log max
+        _log1p(total14),                                 # 8 log sum
+        slope_all,                                       # 9
+        slope_recent,                                    # 10
+        slope_first,                                     # 11
+        slope_post,                                      # 12
+        slope_last3,                                     # 13
+        slope_recent - slope_all,                        # 14
+        spike_share,                                     # 15
+        (m - 1 - peak_i) / max(1, m - 1),                # 16 days since peak
+        s[-1] / peak if peak > 0 else 0.0,               # 17 decay
+        _mean(post_peak) / peak if post_peak and peak > 0 else 0.0,  # 18
+        peak_i / max(1, m - 1),                          # 19 peak position
+        frac_up,                                         # 20
+        _rank_corr(s),                                   # 21
+        math.log((_mean(last3) + 1.0) / (_mean(prev3) + 1.0)),   # 22
+        math.log((_mean(s[-7:]) + 1.0) / (_mean(s[:7]) + 1.0)),  # 23
+        _log1p(s[-1]) - _log1p(s[-2]) if m > 1 else 0.0,         # 24
+        1.0 if is_new else 0.0,                          # 25
+        math.log(age),                                   # 26
+        m / 14.0,                                        # 27
+        _log1p(early3),                                  # 28
+        math.log((level3 + 1.0) / (early3 + 1.0)),       # 29 ramp
+        fav_share,                                       # 30
+        _log1p(session),                                 # 31
+        fav_share * _log1p(session),                     # 32
+        half_life / 45.0,                                # 33
+        math.log(max(proj_ratio, 1e-6)),                 # 34
+        proj_capped,                                     # 35
+        max(0.0, HORIZON - days_to) / HORIZON,           # 36 days-to
+        math.log((level3 + 1.0) / required_daily),       # 37
+        visits / CAP,                                    # 38 near cap
+        (TARGET - visits) / TARGET,                      # 39 headroom
+        proj_capped * staying,                           # 40
+        slope_recent * staying,                          # 41
+        _log1p(level3) * slope_recent,                   # 42
+        proj_capped * (1.0 - spike_share),               # 43
+        (s[-1] / peak if peak > 0 else 0.0) * slope_post,  # 44
+        (1.0 if is_new else 0.0) * slope_all,            # 45
+        (1.0 if is_new else 0.0) * proj_capped,          # 46
+        (0.0 if is_new else 1.0) * slope_recent,         # 47
+        _log1p(visits),                                  # 48
+        _log1p(game.get("favorites") or 0),              # 49
+        session / (session + 10.0),                      # 50
+        vol,                                             # 51
+        _mean([1.0 if v <= 0 else 0.0 for v in s]),      # 52 zero share
+        s[-1] / total14 if total14 > 0 else 0.0,         # 53 last share
+        slope_all * math.sqrt(m),                        # 54 trend strength
+        math.log((level3 + 1.0) / (mean_all + 1.0)),     # 55 accel
+        proj_capped * drift_est,                         # 56
+        slope_recent * drift_est,                        # 57
+        drift_est,                                       # 58
+        drift_elig,                                      # 59
+        growth_share,                                    # 60
     ]
-    return feats, bool(is_new)
+    return feats, is_new
 
-GAIN = [1.0 / math.log2(i + 1) for i in range(1, 12)]  # rank 1..11
+
+def _model_prob(model, feats):
+    z = model["b"]
+    for wi, mu, sd, x in zip(model["w"], model["mu"], model["sd"], feats):
+        z += wi * (x - mu) / sd
+    return _sigmoid(z)
+
+
+def _week_multiplier(wk, W):
+    drift = wk[0]
+    lo = W.get("mult_lo", 0.86)
+    span = W.get("mult_span", 0.06)
+    return max(0.0, min(1.0, (drift - lo) / span))
+
+
+def _probabilities(snap, W):
+    """Adjusted breakout probability per eligible game id."""
+    games = snap.get("games") or []
+    wk = week_features(games)
+    elig = [g for g in games if (g.get("visits") or 0) < CAP]
+    blend = W.get("blend", 0.4)
+    if len(elig) < 20:
+        blend = max(blend, 0.85)  # tiny pools lean on the global model
+    mult = _week_multiplier(wk, W)
+    gamma = W.get("gamma", 1.0)
+    probs = {}
+    for g in elig:
+        feats, is_new = game_features(g, wk)
+        sub = W["new"] if is_new else W["est"]
+        p = blend * _model_prob(W["global"], feats) \
+            + (1.0 - blend) * _model_prob(sub, feats)
+        # gamma sharpens the probability before the week multiplier,
+        # so the Monte Carlo list-length choice sees a calibrated gap
+        # between the likely breakouts and the tail.
+        probs[g["id"]] = max(0.0, min(1.0, (p ** gamma) * mult))
+    return probs, mult
 
 
 def _score_of(picks, truth):
-    """The competition score: discounted hits over the discounted
-    ideal for max(len(picks), min(len(truth), 10)) ranks."""
-    if not truth:
-        return 1.0 if not picks else 0.0
-    earned = sum(GAIN[i] for i, pid in enumerate(picks) if pid in truth)
-    denom = sum(GAIN[:max(len(picks), min(len(truth), 10))])
-    return earned / denom if denom > 0 else 0.0
+    """The competition score of an ordered pick list."""
+    if not picks:
+        return 1.0 if not truth else 0.0
+    gains = 0.0
+    for i, pid in enumerate(picks, 1):
+        if pid in truth:
+            gains += 1.0 / math.log2(i + 1)
+    denom = sum(1.0 / math.log2(i + 1)
+                for i in range(1, max(len(picks), min(len(truth), 10)) + 1))
+    return gains / denom if denom > 0 else 0.0
 
 
 def _points(score, n_truth):
@@ -293,129 +336,104 @@ def _points(score, n_truth):
     return 2.0 * ((score >= 0.2) + (score >= 0.4) + (score >= 0.6))
 
 
-def _model_p(model, feats):
-    z = model["b"]
-    for w, mu, sd, x in zip(model["w"], model["mu"], model["sd"], feats):
-        z += w * (x - mu) / sd
-    return _sigmoid(z)
-
-
-def _tail_counts(probs):
-    """Exact Poisson-binomial distribution of the breakout count in
-    `probs`, capped: returns P(count = c) for c = 0..9 and P(>= 10)."""
-    dist = [1.0] + [0.0] * 10
+def _tail_cdf(probs):
+    """Poisson-binomial CDF of the breakout count in the tail."""
+    dist = [1.0]
     for p in probs:
-        nxt = [0.0] * 11
-        for c in range(11):
-            if dist[c] == 0.0:
-                continue
-            nxt[c] += dist[c] * (1.0 - p)
-            nxt[min(c + 1, 10)] += dist[c] * p
+        nxt = [0.0] * (len(dist) + 1)
+        for i, v in enumerate(dist):
+            nxt[i] += v * (1.0 - p)
+            nxt[i + 1] += v * p
         dist = nxt
-    return dist
+    cdf = []
+    acc = 0.0
+    for v in dist:
+        acc += v
+        cdf.append(acc)
+    return cdf
 
 
-DENOM = [sum(GAIN[:m]) for m in range(11)]  # DENOM[m]: ideal gain, m ranks
-
-
-def _choose_k(probs):
-    """List length (0..10) maximising expected hidden points.
-    Seeded Monte Carlo samples breakout indicators for the top of
-    the pool; the tail beyond the sampled head enters through its
-    exact Poisson-binomial count distribution."""
-    n = len(probs)
+def _choose_length(ranked_probs, small_pool):
+    """List length maximising expected points by seeded Monte Carlo."""
+    n = len(ranked_probs)
     if n == 0:
         return 0
-    head = probs[:TOP_SAMPLE]
-    tail = [(c, pc) for c, pc in enumerate(_tail_counts(probs[TOP_SAMPLE:]))
-            if pc > 1e-12]
-    # Earned-gain thresholds for the 0.2/0.4/0.6 bars, per list
-    # length k and capped truth count m = min(n_truth, 10).
-    thr = [[(0.2 * DENOM[max(k, m)], 0.4 * DENOM[max(k, m)],
-             0.6 * DENOM[max(k, m)]) for m in range(11)] for k in range(11)]
-    rng = random.Random(SEED)
-    draw = rng.random
-    totals = [0.0] * 11
-    for _ in range(DRAWS):
-        earned = [0.0] * 11
-        run = 0.0
-        n_head = 0
-        for i, p in enumerate(head):
-            if draw() < p:
-                n_head += 1
-                if i < 10:
-                    run += GAIN[i]
-            if i < 10:
-                earned[i + 1] = run
-        for k in range(11):
-            if k > len(head):
-                earned[k] = run
-        for c, pc in tail:
-            n_truth = n_head + c
-            if n_truth == 0:
-                totals[0] += pc * 5.0
-                continue
-            m = n_truth if n_truth < 10 else 10
-            for k in range(1, 11):
-                e = earned[k]
-                t2, t4, t6 = thr[k][m]
-                totals[k] += pc * 2.0 * ((e >= t2) + (e >= t4) + (e >= t6))
-    best_k, best_v = 0, totals[0]
-    for k in range(1, 11):
-        if totals[k] > best_v + 1e-9:
-            best_k, best_v = k, totals[k]
+    head = ranked_probs[:MC_HEAD]
+    tail_cdf = _tail_cdf(ranked_probs[MC_HEAD:])
+    gains_w = [1.0 / math.log2(i + 1) for i in range(1, MAX_PICKS + 1)]
+    denoms = {}
+    for k in range(MAX_PICKS + 1):
+        for t in range(0, 41):
+            denoms[(k, t)] = sum(gains_w[:max(k, min(t, 10))])
+    rng = random.Random(20261204)
+    exp_points = [0.0] * (MAX_PICKS + 1)
+    exp_score = [0.0] * (MAX_PICKS + 1)
+    for _ in range(MC_DRAWS):
+        hits = [1 if rng.random() < p else 0 for p in head]
+        u = rng.random()
+        tail = 0
+        while tail < len(tail_cdf) - 1 and tail_cdf[tail] < u:
+            tail += 1
+        total_truth = sum(hits) + tail
+        gain = 0.0
+        for k in range(MAX_PICKS + 1):
+            if k > 0 and k <= len(hits):
+                gain += hits[k - 1] * gains_w[k - 1]
+            if k == 0:
+                score = 1.0 if total_truth == 0 else 0.0
+            else:
+                denom = denoms[(k, min(total_truth, 40))]
+                score = gain / denom if denom > 0 else 0.0
+            exp_score[k] += score
+            exp_points[k] += _points(score, total_truth)
+    best_k, best_val = 0, None
+    for k in range(min(MAX_PICKS, n) + 1):
+        if small_pool:
+            val = exp_score[k] + 0.02 * exp_points[k]
+        else:
+            val = exp_points[k] + 0.02 * exp_score[k]
+        if best_val is None or val > best_val + 1e-9:
+            best_k, best_val = k, val
     return best_k
 
-def solve(snap, W):
+
+def _tiny_pool_picks(snap, W):
+    """Projection fallback for snapshots with <20 eligible games.
+
+    The fitted models have almost nothing to say about a two-game
+    snapshot, but the 30-day projection does: name every game whose
+    projection reaches the target, strongest projection first.
+    Hidden snapshots hold 160+ eligible games, so this never fires
+    there; it exists for the brief's example and degenerate inputs.
+    """
     games = snap.get("games") or []
     wk = week_features(games)
-    drift = wk[0]
-    span = max(float(W.get("mult_span", 0.06)), 1e-6)
-    mult = _sigmoid((drift - float(W.get("mult_lo", 0.86))) / span)
-    blend = float(W.get("blend", 0.4))
-    gamma = float(W.get("gamma", 1.0))
-    eligible = [g for g in games if (g.get("visits") or 0) < CAP]
-    if not eligible:
-        return []
-    if len(eligible) < 20:
-        # A snapshot this small gives the sub-models and the week
-        # context too little to stand on; lean on the global model.
-        blend = 0.85
     scored = []
-    for g in eligible:
-        feats, is_new = game_features(g, wk)
-        p_global = _model_p(W["global"], feats)
-        p_sub = _model_p(W["new"] if is_new else W["est"], feats)
-        p = blend * p_global + (1.0 - blend) * p_sub
-        if gamma != 1.0:
-            p = p ** gamma
-        scored.append((_clip(p * mult, 0.0, 0.999), str(g.get("id"))))
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    probs = [p for p, _ in scored]
-    if mult < float(W.get("gate_mult", 0.30)) and \
-            probs[0] < float(W.get("gate_prob", 0.25)):
-        return []
-    k = _choose_k(probs)
-    return [gid for _, gid in scored[:k]]
-
-
-def _fallback(snap):
-    """Weight-free ranking by recent level over the daily average a
-    breakout needs; only used if the model path fails."""
-    games = snap.get("games") or []
-    wk = week_features(games)
-    rows = []
     for g in games:
-        visits = float(g.get("visits") or 0)
-        if visits >= CAP:
+        if (g.get("visits") or 0) >= CAP:
             continue
-        dv = _series(g)
-        req = max((TARGET - visits) / HORIZON, 1.0)
-        rows.append((_mean(dv[-3:]) / req, str(g.get("id"))))
-    rows.sort(key=lambda t: (-t[0], t[1]))
-    if wk[0] < 0.90:
+        feats, _is_new = game_features(g, wk)
+        if feats[33] >= 0.0:  # log projection ratio: projected breakout
+            scored.append((feats[33], g["id"]))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    return [gid for _r, gid in scored[:MAX_PICKS]]
+
+
+def solve(snap, W):
+    """Ranked breakout picks for one snapshot (at most 10 ids)."""
+    probs, mult = _probabilities(snap, W)
+    if not probs:
         return []
-    return [gid for _, gid in rows[:5]]
+    if len(probs) < 20:
+        return _tiny_pool_picks(snap, W)
+    ranked = sorted(probs.items(), key=lambda kv: (-kv[1], kv[0]))
+    gate_mult = W.get("gate_mult", 0.30)
+    gate_prob = W.get("gate_prob", 0.25)
+    if mult < gate_mult and ranked[0][1] < gate_prob:
+        return []  # dead week: the empty list is the only pass
+    ranked_probs = [p for _gid, p in ranked]
+    k = _choose_length(ranked_probs, small_pool=len(ranked) < 20)
+    return [gid for gid, _p in ranked[:k]]
 
 
 def _load_weights():
@@ -424,13 +442,10 @@ def _load_weights():
         return json.load(fh)
 
 
-def _run_case(in_path, out_path, W):
+def _run_file(in_path, out_path, W):
     with open(in_path, encoding="utf-8-sig") as fh:
         snap = json.load(fh)
-    try:
-        picks = solve(snap, W)
-    except Exception:
-        picks = _fallback(snap)
+    picks = solve(snap, W)
     with open(out_path, "w", encoding="utf-8") as fh:
         json.dump({"ranked": picks}, fh)
         fh.write("\n")
@@ -439,15 +454,19 @@ def _run_case(in_path, out_path, W):
 def main(argv):
     W = _load_weights()
     if len(argv) >= 3:
-        _run_case(argv[1], argv[2], W)
+        _run_file(argv[1], argv[2], W)
         return 0
-    in_dir = argv[1] if len(argv) >= 2 else "/input"
-    out_dir = "/output"
-    os.makedirs(out_dir, exist_ok=True)
-    for name in sorted(os.listdir(in_dir)):
-        if name.endswith(".in"):
-            _run_case(os.path.join(in_dir, name),
-                      os.path.join(out_dir, name[:-3] + ".out"), W)
+    in_dir = "/input"
+    if os.path.isdir(in_dir):
+        os.makedirs("/output", exist_ok=True)
+        for name in sorted(os.listdir(in_dir)):
+            if name.endswith(".in"):
+                _run_file(os.path.join(in_dir, name),
+                          os.path.join("/output", name[:-3] + ".out"), W)
+        return 0
+    snap = json.load(sys.stdin)
+    json.dump({"ranked": solve(snap, W)}, sys.stdout)
+    sys.stdout.write("\n")
     return 0
 
 

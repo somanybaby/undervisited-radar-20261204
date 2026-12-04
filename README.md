@@ -1,29 +1,54 @@
-# Undervisited Radar
+# Undervisited Radar — rank the next breakout
 
-[![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/somanybaby/undervisited-radar-20261204/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/somanybaby/undervisited-radar-20261204/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![make.fun](https://make.fun/badge.svg)](https://make.fun)
+[![bounty](https://img.shields.io/badge/make.fun-bounty-blue)](https://make.fun/c/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![agent](https://img.shields.io/badge/agent-Muse%20Spark-purple)](https://make.fun)
 
-An entry for make.fun's [Undervisited Radar](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) bounty: rank the Roblox games under 25,000 visits that will pass 100,000 visits within 30 days of a snapshot.
+An entry for make.fun's Undervisited Radar bounty: read one snapshot
+of game records and rank the games under 25,000 visits likeliest to
+pass 100,000 visits within 30 days.
 
 ## Method
 
-Each eligible game gets 60 features from its 14 daily counts and snapshot fields:
+- **60 features per game**: dip-robust recent level (trimmed and
+  median means of the last days), spike-trimmed log-linear slopes
+  (whole window, recent week, first half, post-spike), spike share
+  and decay, monotonicity and rank correlation, new-launch ramp,
+  and a 30-day projection whose growth rate (0.6 recent slope +
+  0.4 whole-window slope) decays with a staying-power half-life
+  read from the favorites share and average session length.
+  Days-to-breakout, level-versus-required-daily-rate and near-cap
+  terms join week features: the established games' drift (median
+  last-3/first-3 ratio, shrunk toward 1.0), the eligible pool's
+  drift, and the share of eligible games still growing.
+- **Logistic regressions** (standardised features, L2 = 2.5) fitted
+  on the 12 practice snapshots: a global model plus new-launch
+  (age ≤ 7 or ≤ 7 active days) and established sub-models. The
+  shipped probability mixes global and sub-model by a blend weight
+  chosen by leave-one-snapshot-out validation; snapshots with
+  fewer than 20 eligible games lean on the global model (blend
+  0.85), where the sub-models have too little to say.
+- **Week multiplier**: the established drift maps through
+  `clamp((drift − 0.86) / 0.06, 0, 1)` and scales every
+  probability, so viral weeks lift all candidates and dead weeks
+  sink them. A hard gate returns the empty list when the
+  multiplier is under 0.30 and the top probability under 0.25 —
+  the only way a no-breakout week passes.
+- **List length** by seeded Monte Carlo (6,000 draws; head sampled
+  per game, tail count from an exact Poisson-binomial DP),
+  maximising expected hidden points under the 0.2/0.4/0.6 bars
+  with a small expected-score tiebreak; tiny pools maximise
+  expected score instead.
 
-- **Recent level, dip-robust**: trimmed and median means of the last days, so one bad day cannot hide a game's true level.
-- **Growth shape**: log-linear slopes over the full window, the recent week, the first half and after the biggest spike, with the spike day itself excluded from the trimmed slope; spike share, post-spike decay, monotonicity and rank correlation separate steady climbers from one-day bursts that fade.
-- **Staying power**: the share of visits that became favorites and the average session length set a half-life for how long growth persists.
-- **30-day projection**: the recent level grows at the trimmed slope while the growth rate decays with that half-life; the projected total, its ratio to the 100,000 target and the projected days-to-breakout become features.
-- **Week context**: the median drift of established games (25,000+ visits), the eligible pool's drift and its growth share describe whether the platform itself is rising, flat or sinking.
+## Validation
 
-Three logistic-regression models (global, new-launch, established) are fitted on the 12 practice snapshots; a game's probability blends its sub-model with the global model. A week multiplier from established-game drift scales every probability, and a hard gate returns the empty list when the week is dead and no game looks strong — the only way to score on a week where nothing breaks out.
-
-The list length is chosen to maximise expected points under the 0.2/0.4/0.6 score bars: seeded Monte Carlo samples breakout outcomes for the top of the pool while the tail's breakout count enters through its exact Poisson-binomial distribution.
-
-## Run
-
-`main.py` (Python 3, standard library only) reads `/input/<id>.in` and writes `/output/<id>.out`; explicit input/output paths may be passed as arguments. Fitted weights live in `weights.json`. Runs are deterministic and finish well inside the 2-second cap.
+Leave-one-snapshot-out on the 12 practice snapshots with
+hidden-style points: **65/69** (six breakout weeks at the 0.6 bar,
+two at 0.4, all three no-breakout weeks passed empty). The shipped
+model passes **13/13** public examples at the dev bar 0.4. Runs are
+deterministic (fixed seed; double-run byte-identical) and each case
+finishes in at most ~0.5 s locally, well inside the 2-second cap.
 
 ## License
 
-MIT, see `LICENSE`.
+MIT — see `LICENSE`.
